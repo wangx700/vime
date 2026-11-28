@@ -21,11 +21,14 @@ local NaN probes, whose temporary buffers can grow with TP size.
 from __future__ import annotations
 
 import logging
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import torch
+
+from vime.utils import accelerator
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -345,42 +348,113 @@ def validate_export_weights(index):
         raise ValueError("Sparse HCCL cannot export NaN weights; update rejected on all trainer ranks")
 
 
-class _SnapshotRefreshQueue:
-    """Bound sparse baseline refreshes by bytes and row count.
+class _SnapshotPrefetch:
+    """Overlap the next host shard copy with the current shard comparison."""
 
-    Two blocking packed copies per batch establish host visibility before
-    index_copy_. This avoids two device synchronizations for every parameter.
-    The queue is drained before the generator completes and the next version.
-    """
+    def __init__(self, device):
+        self.stream = accelerator.new_stream(device=device)
+        self.buffers = [None, None]
+        self.consumed = [None, None]
+        self.slot = 0
+
+    def load(self, local, snapshot):
+        self.slot ^= 1
+        slot = self.slot
+        with accelerator.stream(self.stream):
+            if self.consumed[slot] is not None:
+                self.stream.wait_event(self.consumed[slot])
+            buffer = self.buffers[slot]
+            if buffer is None or buffer.dtype != local.dtype or buffer.numel() < local.numel():
+                buffer = self.buffers[slot] = torch.empty_like(local)
+            base = buffer[: local.numel()]
+            base.copy_(snapshot, non_blocking=True)
+            self.ready = self.stream.record_event()
+        return base
+
+    def compare(self, local, base):
+        compute = accelerator.current_stream(local.device)
+        compute.wait_event(self.ready)
+        try:
+            return shard_delta_mask(local, base)
+        finally:
+            self.consumed[self.slot] = compute.record_event()
+
+    def close(self):
+        for event in self.consumed:
+            if event is not None:
+                self.stream.wait_event(event)
+        self.stream.synchronize()
+
+
+class _SnapshotRefreshQueue:
+    """Copy one bounded batch back while the caller converts and gathers its deltas."""
 
     def __init__(self, max_bytes=32 << 20, max_rows=32):
         self.max_bytes, self.max_rows = max_bytes, max_rows
         self.rows = []
         self.nbytes = 0
+        self.streams = {}
+        self.in_flight = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *exc):
+        self.finish(apply=exc_type is None)
 
     def add(self, snapshot, indices, values):
         if not indices.numel():
             return
-        size = indices.numel() * (indices.element_size() + values.element_size())
-        if self.rows and (self.nbytes + size > self.max_bytes or self.rows[0][2].dtype != values.dtype):
-            self.flush()
-        self.rows.append((snapshot, indices, values))
-        self.nbytes += size
-        if self.nbytes >= self.max_bytes or len(self.rows) >= self.max_rows:
-            self.flush()
+        if snapshot.device == values.device:
+            snapshot.index_copy_(0, indices, values)
+            return
+        element_bytes = indices.element_size() + values.element_size()
+        limit = max(1, self.max_bytes // element_bytes)
+        for start in range(0, indices.numel(), limit):
+            end = min(start + limit, indices.numel())
+            size = (end - start) * element_bytes
+            if self.rows and (self.nbytes + size > self.max_bytes or len(self.rows) >= self.max_rows):
+                self.submit()
+            self.rows.append((snapshot, indices[start:end], values[start:end]))
+            self.nbytes += size
 
-    def flush(self):
+    def submit(self):
         if not self.rows:
             return
-        indices = torch.cat([row[1] for row in self.rows]).to("cpu", non_blocking=False)
-        values = torch.cat([row[2] for row in self.rows]).to("cpu", non_blocking=False)
-        offset = 0
-        for snapshot, local_indices, _ in self.rows:
-            end = offset + local_indices.numel()
-            snapshot.index_copy_(0, indices[offset:end], values[offset:end])
-            offset = end
+        self.finish()
+        if len(self.rows) == 1:
+            _, indices, values = self.rows[0]
+        else:
+            indices = torch.cat([idx for _, idx, _ in self.rows])
+            values = torch.cat([val for _, _, val in self.rows])
+        targets = [(snapshot, idx.numel()) for snapshot, idx, _ in self.rows]
+        host_indices = torch.empty_like(indices, device="cpu", pin_memory=True)
+        host_values = torch.empty_like(values, device="cpu", pin_memory=True)
+        stream = self.streams.get(values.device)
+        if stream is None:
+            stream = self.streams[values.device] = accelerator.new_stream(device=values.device)
+        stream.wait_stream(accelerator.current_stream(values.device))
+        # Retain both DMA sources and destinations even if the second copy fails.
+        self.in_flight = (stream, (indices, values), (host_indices, host_values), targets)
+        with accelerator.stream(stream):
+            host_indices.copy_(indices, non_blocking=True)
+            host_values.copy_(values, non_blocking=True)
         self.rows.clear()
         self.nbytes = 0
+
+    def finish(self, *, apply=True):
+        if self.in_flight is None:
+            return
+        stream, _sources, (indices, values), targets = self.in_flight
+        stream.synchronize()
+        self.in_flight = None
+        if not apply:
+            return
+        offset = 0
+        for snapshot, count in targets:
+            end = offset + count
+            snapshot.index_copy_(0, indices[offset:end], values[offset:end])
+            offset = end
 
 
 def shard_delta_mask(local_new, local_snap):
@@ -416,22 +490,24 @@ def compact_shard_masks(locals_, masks):
     return result
 
 
-def iter_delta_entries(index, snapshots, *, batch_size=32):
+def iter_delta_entries(index, snapshots, *, batch_size=32, refresh=None):
     """Batch dynamic diff extraction, preserving verl's record/slot ordering."""
     max_mask_bytes = 32 << 20
     pending, masks, locals_ = [], [], []
-    staging = {}
-    refresh = _SnapshotRefreshQueue()
+    prefetchers = {}
     mask_bytes = 0
     batch_key = None
 
     def flush():
-        deltas = iter(compact_shard_masks(locals_, masks))
+        changes = compact_shard_masks(locals_, masks)
+        active_snapshots = (snap for _, _, snap in pending if snap is not None)
+        for snapshot, (indices, values) in zip(active_snapshots, changes, strict=True):
+            refresh.add(snapshot, indices, values)
+        refresh.submit()
+        deltas = iter(changes)
         for record, local, snapshot in pending:
             if snapshot is not None:
                 indices, values = next(deltas)
-                if indices.numel():
-                    refresh.add(snapshot, indices, values)
             else:
                 device = local.device if local is not None else torch.accelerator.current_device_index()
                 dtype = local.dtype if local is not None else record.dtype
@@ -445,32 +521,36 @@ def iter_delta_entries(index, snapshots, *, batch_size=32):
         masks.clear()
         locals_.clear()
 
-    for record in index:
-        local = _device_shard(record) if record.param is not None else None
-        active = local is not None and record.contributes
-        key = (local.device, local.dtype) if active else batch_key
-        size = local.numel() if active else 0
-        if pending and (key != batch_key or mask_bytes + size > max_mask_bytes or len(pending) >= batch_size):
+    with ExitStack() as cleanup:
+        if refresh is None:
+            refresh = cleanup.enter_context(_SnapshotRefreshQueue())
+        for record in index:
+            local = _device_shard(record) if record.param is not None else None
+            active = local is not None and record.contributes
+            key = (local.device, local.dtype) if active else batch_key
+            size = local.numel() if active else 0
+            snapshot = prefetch = None
+            if active:
+                snapshot = snapshots.get(record.megatron_name)
+                if snapshot is None or snapshot.shape != local.shape or snapshot.dtype != local.dtype:
+                    raise RuntimeError(f"{record.megatron_name}: no matching seed snapshot for this shard")
+                if snapshot.device != local.device:
+                    prefetch = prefetchers.get(local.device)
+                    if prefetch is None:
+                        prefetch = prefetchers[local.device] = _SnapshotPrefetch(local.device)
+                        cleanup.callback(prefetch.close)
+                    # Submit before flushing the previous diff batch, including at batch_size=1.
+                    base = prefetch.load(local, snapshot)
+            if pending and (key != batch_key or mask_bytes + size > max_mask_bytes or len(pending) >= batch_size):
+                yield from flush()
+                mask_bytes = 0
+            batch_key = key
+            if active:
+                masks.append(
+                    prefetch.compare(local, base) if prefetch is not None else shard_delta_mask(local, snapshot)
+                )
+                locals_.append(local)
+                mask_bytes += size
+            pending.append((record, local, snapshot))
+        if pending:
             yield from flush()
-            mask_bytes = 0
-        batch_key = key
-        snapshot = None
-        if active:
-            snapshot = snapshots.get(record.megatron_name)
-            if snapshot is None or snapshot.shape != local.shape or snapshot.dtype != local.dtype:
-                raise RuntimeError(f"{record.megatron_name}: no matching seed snapshot for this shard")
-            base = snapshot
-            if snapshot.device != local.device:
-                buffer = staging.get(key)
-                if buffer is None or buffer.numel() < local.numel():
-                    buffer = torch.empty_like(local)
-                    staging[key] = buffer
-                base = buffer[: local.numel()]
-                base.copy_(snapshot, non_blocking=True)
-            masks.append(shard_delta_mask(local, base))
-            locals_.append(local)
-            mask_bytes += size
-        pending.append((record, local, snapshot))
-    if pending:
-        yield from flush()
-    refresh.flush()

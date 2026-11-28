@@ -31,7 +31,7 @@ import re
 import sys
 import time
 import types
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch as mock_patch
@@ -1263,6 +1263,212 @@ def test_unordered_sparse_payload_keeps_value_pairing_and_rejects_duplicates(ind
 
 
 @pytest.fixture
+def snapshot_streams(monkeypatch, coordinate_converter):
+    """Run queued copies only at their stream dependencies, using CPU tensor storage."""
+    from vime.backends.megatron_utils.delta_sync import megatron_delta_export as export
+
+    class Stream:
+        def __init__(self):
+            self.tasks = []
+            self.done = 0
+            self.waits = []
+
+        def record_event(self):
+            return self, len(self.tasks)
+
+        def wait_event(self, event):
+            stream, end = event
+            self.waits.append(stream)
+            self.tasks.append(lambda: stream.run(end))
+
+        def wait_stream(self, stream):
+            self.wait_event(stream.record_event())
+
+        def run(self, end):
+            while self.done < end:
+                task = self.tasks[self.done]
+                self.done += 1
+                task()
+
+        def synchronize(self):
+            self.run(len(self.tasks))
+
+    compute = Stream()
+    streams, active, copies = [], [compute], []
+
+    def new_stream(device):
+        stream = Stream()
+        streams.append(stream)
+        return stream
+
+    @contextmanager
+    def use(stream):
+        active.append(stream)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    copy = torch.Tensor.copy_
+
+    def copy_(dest, source, non_blocking=False):
+        stream = active[-1]
+        if stream is compute:
+            return copy(dest, source, non_blocking=non_blocking)
+        assert non_blocking
+        copies.append((stream, dest.data_ptr(), source.data_ptr()))
+        stream.tasks.append(lambda: copy(dest, source))
+        return dest
+
+    empty_like = torch.empty_like
+
+    def allocate(tensor, **kwargs):
+        if kwargs.get("device") == "cpu":
+            assert kwargs.pop("pin_memory")
+        return empty_like(tensor, **kwargs)
+
+    mask = export.shard_delta_mask
+
+    def compare(local, base):
+        result = torch.empty_like(local, dtype=torch.bool)
+        compute.tasks.append(lambda: copy(result, mask(local, base)))
+        return result
+
+    compact = export.compact_shard_masks
+
+    def compact_after_compute(locals_, masks):
+        compute.synchronize()
+        return compact(locals_, masks)
+
+    # Give the CPU snapshot a distinct logical device to exercise both DMA paths.
+    class HostSnapshot(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cpu:0")
+
+    monkeypatch.setattr(export, "_device_shard", lambda row: row.param.view(-1))
+    monkeypatch.setattr(export.accelerator, "new_stream", new_stream)
+    monkeypatch.setattr(export.accelerator, "stream", use)
+    monkeypatch.setattr(export.accelerator, "current_stream", lambda device: compute)
+    monkeypatch.setattr(torch.Tensor, "copy_", copy_)
+    monkeypatch.setattr(torch, "empty_like", allocate)
+    monkeypatch.setattr(export, "shard_delta_mask", compare)
+    monkeypatch.setattr(export, "compact_shard_masks", compact_after_compute)
+    return export, HostSnapshot, streams, compute, copies
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_snapshot_transfers_two_round_revert(snapshot_streams, cpu_sparse_updater, monkeypatch, batch_size):
+    from vime.backends.megatron_utils.delta_sync.coordinate_replay import CoordinateReplay
+
+    export, host, streams, compute, copies = snapshot_streams
+    rows, snapshots, receiver = [], {}, {}
+    for i in range(4):
+        name = f"weight{i}"
+        param = torch.zeros(8)
+        rows.append(
+            export.McoreParamExport(name, param, None, slots=[(name, (8,))], coordinates=CoordinateReplay((((),),)))
+        )
+        snapshots[name] = param.clone().as_subclass(host)
+        receiver[name] = param.clone()
+
+    updater = cpu_sparse_updater.UpdateWeightFromSparseHCCL.__new__(cpu_sparse_updater.UpdateWeightFromSparseHCCL)
+    updater._index, updater._snapshots, updater._gather_workspaces = rows, snapshots, {}
+    updater.args = SimpleNamespace(
+        update_weight_delta_batch_diff=batch_size,
+        update_weight_delta_batch_gather=batch_size,
+        update_weight_buffer_size=8 if batch_size == 1 else 1024,
+    )
+    monkeypatch.setattr(cpu_sparse_updater.dist, "get_rank", lambda: 0)
+
+    def sync_error(error):
+        if error is not None:
+            raise error
+
+    updater._sync_publish_error = sync_error
+
+    published = []
+
+    def publish(patches):
+        assert len([s for s, *_ in copies if s is streams[0]]) >= 2
+        for item in patches:
+            i = len(published)
+            assert item.name == rows[i].megatron_name and item.indices.tolist() == [i]
+            value = item.values.item()
+            # The batch is available for publication while the CPU baseline is still old.
+            assert snapshots[item.name][i].item() == 1 - value
+            receiver[item.name][item.indices.long()] = item.values
+            published.append(value)
+
+    updater._publish_flush = publish
+    for value in (1.0, 0.0):
+        streams.clear()
+        copies.clear()
+        published.clear()
+        for i, row in enumerate(rows[:-1]):
+            row.param[i] = value
+        updater._send_sparse_delta()
+        assert published == [value] * 3
+        prefetch, writeback = streams
+        destinations = [dst for stream, dst, _ in copies if stream is prefetch]
+        assert len(set(destinations)) == 2 and destinations[:2] == destinations[2:]
+        assert prefetch in compute.waits and compute in prefetch.waits and compute in writeback.waits
+        assert all(s.done == len(s.tasks) for s in streams)
+        for row in rows:
+            assert torch.equal(row.param, snapshots[row.megatron_name])
+            assert torch.equal(row.param, receiver[row.megatron_name])
+
+
+@pytest.mark.unit
+def test_snapshot_transfers_drain_on_close(snapshot_streams):
+    from vime.backends.megatron_utils.delta_sync.coordinate_replay import CoordinateReplay
+
+    export, host, streams, _, _ = snapshot_streams
+    rows = [
+        export.McoreParamExport(
+            name, torch.ones(8), None, slots=[(name, (8,))], coordinates=CoordinateReplay((((),),))
+        )
+        for name in ("a", "b")
+    ]
+    snapshots = {row.megatron_name: torch.zeros(8).as_subclass(host) for row in rows}
+    entries = export.iter_delta_entries(rows, snapshots, batch_size=1)
+    next(entries)
+    assert len(streams) == 2 and any(s.done < len(s.tasks) for s in streams)
+    entries.close()
+    assert all(s.done == len(s.tasks) for s in streams)
+    assert all(snapshot.count_nonzero().item() == 0 for snapshot in snapshots.values())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fail_values_copy", [False, True])
+def test_snapshot_transfers_bounded_writeback(snapshot_streams, monkeypatch, fail_values_copy):
+    export, host, streams, _, copies = snapshot_streams
+    snapshot = torch.zeros(9).as_subclass(host)
+    indices = torch.arange(1, 9)
+    values = indices.float()
+    queued_copy = torch.Tensor.copy_
+
+    def copy(dest, source, **kwargs):
+        if fail_values_copy and source.dtype == values.dtype:
+            raise RuntimeError("injected value copy failure")
+        return queued_copy(dest, source, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", copy)
+    expected_error = pytest.raises(RuntimeError, match="value copy failure") if fail_values_copy else nullcontext()
+    with expected_error, export._SnapshotRefreshQueue(max_bytes=3 * 12) as refresh:
+        refresh.add(snapshot, indices, values)
+        refresh.submit()
+    (stream,) = streams
+    assert stream.done == len(stream.tasks)
+    if fail_values_copy:
+        assert len(copies) == 1 and snapshot.count_nonzero().item() == 0
+    else:
+        # Eight int64/float32 pairs fit into three D2H batches of at most three pairs.
+        assert len(copies) == 6 and torch.equal(snapshot, torch.arange(9).float())
+
+
+@pytest.fixture
 def coordinate_converter(monkeypatch):
     names = (
         "megatron",
@@ -1669,15 +1875,13 @@ def test_coordinates_across_vision_qkv_sources(coordinate_converter, monkeypatch
     assert not nemotron_h_vl._QKV_CACHE
 
 
-@pytest.mark.unit
-def test_coordinates_update_rerecords_layout_changes(coordinate_converter, monkeypatch):
+@pytest.fixture
+def cpu_sparse_updater(coordinate_converter, monkeypatch):
     probe_module, _, _ = coordinate_converter
-    from vime.utils import distributed_utils
-
-    # Only the transport endpoints need serving packages. Exercise the updater
-    # and the real slot-directory builder on CPU without starting rollout engines.
     monkeypatch.setitem(
-        sys.modules, "vllm.distributed.weight_transfer.sparse_nccl_engine", SimpleNamespace(SparseWeightPatch=object)
+        sys.modules,
+        "vllm.distributed.weight_transfer.sparse_nccl_engine",
+        SimpleNamespace(SparseWeightPatch=SimpleNamespace),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -1689,6 +1893,14 @@ def test_coordinates_update_rerecords_layout_changes(coordinate_converter, monke
     spec = importlib.util.spec_from_file_location(package + "_test_recorded_layout", file)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.unit
+def test_coordinates_update_rerecords_layout_changes(cpu_sparse_updater, monkeypatch):
+    from vime.utils import distributed_utils
+
+    module = cpu_sparse_updater
     instance = module.UpdateWeightFromSparseHCCL.__new__(module.UpdateWeightFromSparseHCCL)
     name = "module.module.decoder.layers.0.self_attention.linear_qkv.weight"
     param = torch.zeros(16, 8)

@@ -6,6 +6,7 @@ import logging
 import socket
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from math import prod
 
 import ray
@@ -21,6 +22,7 @@ from vllm_ascend.distributed.weight_transfer.sparse_hccl_engine import (
 from vime.utils.distributed_utils import get_gloo_group
 
 from ..delta_sync.megatron_delta_export import (
+    _SnapshotRefreshQueue,
     build_export_index,
     iter_delta_entries,
     prime_delta_snapshots,
@@ -403,16 +405,18 @@ class UpdateWeightFromSparseHCCL:
             workspaces=self._gather_workspaces,
             sync_error=self._sync_publish_error,
         )
-        for slots, dtype_name, counts, indices, values, group in iter_delta_entries(
-            self._index,
-            self._snapshots,
-            batch_size=self.args.update_weight_delta_batch_diff,
-        ):
-            queue.put(group, slots, dtype_name, counts, indices, values)
-        queue.flush_all()
-        if dist.get_rank() == 0:
-            for bucket in buckets.values():
-                bucket.flush()
+        # The last D2H transfer can overlap the final gather and publication.
+        with _SnapshotRefreshQueue() as refresh:
+            entries = iter_delta_entries(
+                self._index, self._snapshots, batch_size=self.args.update_weight_delta_batch_diff, refresh=refresh
+            )
+            with closing(entries):
+                for slots, dtype_name, counts, indices, values, group in entries:
+                    queue.put(group, slots, dtype_name, counts, indices, values)
+            queue.flush_all()
+            if dist.get_rank() == 0:
+                for bucket in buckets.values():
+                    bucket.flush()
 
     @torch.no_grad()
     def update_weights(self) -> None:
