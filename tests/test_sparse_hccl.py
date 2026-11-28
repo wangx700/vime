@@ -700,8 +700,8 @@ def distributed_rendezvous(tmp_path):
     del store
 
 
-def test_nonempty_delta_always_uses_vime_converter(monkeypatch):
-    """Cached slots must not bypass the converter for nonempty deltas."""
+def test_nonempty_delta_without_coordinate_layout_uses_vime_converter(monkeypatch):
+    """Cached slots alone cannot describe a custom conversion."""
     local = torch.tensor([[11.0, 0.0], [0.0, 13.0]])
     calls = []
 
@@ -710,7 +710,7 @@ def test_nonempty_delta_always_uses_vime_converter(monkeypatch):
         return {"weight": probe * 2}
 
     monkeypatch.setattr(megatron_delta_export, "_device_shard", lambda record: local.view(-1))
-    record = SimpleNamespace(
+    record = megatron_delta_export.McoreParamExport(
         param=local,
         probe=SimpleNamespace(megatron_to_hf=convert),
         megatron_name="weight",
@@ -1283,6 +1283,50 @@ def test_coordinates_match_full_native_conversion(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("projection,partition_dim", [(1, 0), (2, 0), (2, 1)])
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_coordinates_expert_deltas_match_dense_probe(
+    coordinate_converter, monkeypatch, projection, partition_dim, tp_size, dtype
+):
+    probe_module, _, _ = coordinate_converter
+    export = importlib.import_module("vime.backends.megatron_utils.delta_sync.megatron_delta_export")
+    name = f"module.module.decoder.layers.3.mlp.experts.linear_fc{projection}.weight7"
+    attrs = {
+        "tensor_model_parallel": True,
+        "partition_dim": partition_dim,
+        "partition_stride": 2 if projection == 1 else 1,
+    }
+    info = SimpleNamespace(name=name, attrs=attrs)
+    args = SimpleNamespace(vocab_size=32, kv_channels=2, hidden_size=4, num_attention_heads=4, num_query_groups=2)
+    param = torch.zeros(6, 4, dtype=dtype)
+    for rank in range(tp_size):
+        probe = probe_module.SparseHFProbe(args, "Qwen3MoeConfig", info, rank, tp_size)
+        row = export.McoreParamExport(name, param, probe)
+        indices = torch.arange(param.numel())
+        values = indices.to(dtype)
+        values[0], values[2] = -0.0, float("nan")
+        row.slots = [(key, tuple(t.shape)) for key, t in probe.megatron_to_hf(param).items()]
+        layout = probe.expert_coordinates(param.shape, row.slots)
+        assert layout is not None
+        # Test every position, a pair straddling the FC1 split, and an empty delta.
+        for selection in (indices, indices[11:13], indices[:0], indices[2:3]):
+            row.expert_coordinates = None
+            expected = export.mcore_hf_delta_entry(row, selection, values[selection])
+            row.expert_coordinates = layout
+            with monkeypatch.context() as patch:
+                patch.setattr(probe, "megatron_to_hf", lambda _: pytest.fail("dense probe on expert fast path"))
+                actual = export.mcore_hf_delta_entry(row, selection, values[selection])
+            assert actual[:2] == expected[:2]
+            for tensor, reference in zip(actual[2:], expected[2:], strict=True):
+                assert tensor.dtype == reference.dtype
+                assert torch.equal(tensor.view(torch.uint8), reference.view(torch.uint8))
+        assert probe.expert_coordinates(param.shape, [("other_slot", param.shape)]) is None
+        probe.info = SimpleNamespace(name=name, attrs={**attrs, "partition_sections": (4, 4)})
+        assert probe.expert_coordinates(param.shape, row.slots) is None
+
+
+@pytest.mark.unit
 def test_coordinates_need_no_bridge_or_collective(coordinate_converter, monkeypatch):
     probe_module, common, converter = coordinate_converter
     monkeypatch.setitem(sys.modules, "megatron.bridge", None)
@@ -1594,14 +1638,9 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
 
     seed = dict(converter.convert_to_hf(args, "qwen3", name, live.detach().clone(), quantization_config=None))
     info = SimpleNamespace(name=name, attrs={})
-    record = SimpleNamespace(
+    record = export.McoreParamExport(
         param=live,
-        contributes=True,
         megatron_name=name,
-        slots=None,
-        hf_vocab_size=4,
-        module=None,
-        gather_group=None,
         probe=probe_module.SparseHFProbe(args, "qwen3", info, 0, 1),
     )
     # Only the accelerator access boundary is replaced for this CPU regression.

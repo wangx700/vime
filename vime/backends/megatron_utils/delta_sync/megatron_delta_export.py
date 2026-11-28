@@ -28,6 +28,7 @@ import torch
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
+    from .sparse_hf_export import ExpertCoordinates
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,7 @@ class McoreParamExport:
     slots: list | None = None
     # Owner dtype shared with PP placeholders to preserve gather queue order.
     dtype: torch.dtype | None = None
+    expert_coordinates: ExpertCoordinates | None = None
 
 
 def build_export_index(iterator, megatron_model) -> list[McoreParamExport]:
@@ -99,6 +101,9 @@ def build_export_index(iterator, megatron_model) -> list[McoreParamExport]:
     _exchange_slot_tables(index)
     if any(record.slots is None for record in index):
         raise ValueError("VIME sparse parameter directory contains an unowned row")
+    for record in index:
+        if record.contributes:
+            record.expert_coordinates = record.probe.expert_coordinates(record.param.shape, record.slots)
     return index
 
 
@@ -155,7 +160,8 @@ def mcore_hf_delta_entry(
     """Convert one parameter's shard-local delta into its final HF-coordinate
     entry ``(slots, dtype_str, counts, hf_idx, hf_val)``.
 
-    Scatters the delta into a NaN buffer of the LOCAL shard shape (exactly what
+    Known expert layouts translate sorted indices directly. The fallback
+    scatters the delta into a NaN buffer of the LOCAL shard shape (exactly what
     the native VIME converter receives), runs the comm-stubbed probe -- real
     group sizes, gathers synthesized locally, so the mapping executes its real
     TP>1 code paths -- and extracts each output slot's surviving positions.
@@ -185,6 +191,9 @@ def mcore_hf_delta_entry(
             torch.empty(0, dtype=torch.int32, device=lval.device),
             torch.empty(0, dtype=lval.dtype, device=lval.device),
         )
+
+    if rec.expert_coordinates is not None:
+        return cached, dtype_str, *rec.expert_coordinates.convert(lidx, lval)
 
     buf = torch.full(tuple(rec.param.shape), float("nan"), dtype=lval.dtype, device=lval.device)
     if lidx.numel():
