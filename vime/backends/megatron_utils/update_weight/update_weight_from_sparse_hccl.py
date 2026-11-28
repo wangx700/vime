@@ -259,10 +259,7 @@ class UpdateWeightFromSparseHCCL:
                     local_weights = self._iterator.local_weights()
                     for record in self._index:
                         param = local_weights.get(record.megatron_name)
-                        if (param is None) != (record.param is None) or (
-                            param is not None
-                            and (param.shape != record.param.shape or param.dtype != record.param.dtype)
-                        ):
+                        if record.shard_layout(param) != record.local_layout:
                             raise ValueError(f"Sparse export layout changed after offload: {record.megatron_name}")
                 except BaseException as exc:
                     error = exc

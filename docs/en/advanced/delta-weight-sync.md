@@ -85,6 +85,13 @@ original order. This applies to both the seed and later deltas. The batch budget
 is `--update-weight-buffer-size` in bytes. Install the same sparse wire batching
 patch on trainers and rollout workers before enabling the option.
 
+When building the export index, the trainer records the HF slots for its PP
+layers and EP experts. For an ordinary row or column TP shard whose HF output
+preserves element order, later deltas map only the changed local offsets.
+Vocabulary padding outside the exported prefix is discarded. The mapping and
+shard snapshots belong to that training layout. Start a new full seed when
+reconfiguring parallelism.
+
 The first update uses Seed, and subsequent updates use Diff while the baseline is valid.
 On reconnection, VIME resumes Diff only if an explicit
 suspension preserved a valid baseline, the rollout engines have the same actor IDs

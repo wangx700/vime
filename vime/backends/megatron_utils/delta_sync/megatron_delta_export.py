@@ -21,14 +21,14 @@ Probe buffers and output scans remain dense and can grow with TP size.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
-    from .sparse_hf_export import ExpertCoordinates
+    from .sparse_hf_export import ShardCoordinates
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,26 @@ class McoreParamExport:
     slots: list | None = None
     # Owner dtype shared with PP placeholders to preserve gather queue order.
     dtype: torch.dtype | None = None
-    expert_coordinates: ExpertCoordinates | None = None
+    coordinates: ShardCoordinates | None = None
+    local_layout: tuple | None = field(init=False, repr=False)
+
+    def __post_init__(self):
+        self.local_layout = self.shard_layout(self.param)
+
+    @staticmethod
+    def shard_layout(param):
+        if param is None:
+            return None
+        sections = getattr(param, "partition_sections", None)
+        return (
+            tuple(param.shape),
+            param.dtype,
+            getattr(param, "tensor_model_parallel", False),
+            getattr(param, "partition_dim", -1),
+            getattr(param, "partition_stride", 1),
+            None if sections is None else tuple(sections),
+            getattr(param, "parallel_mode", None),
+        )
 
 
 def build_export_index(iterator, megatron_model) -> list[McoreParamExport]:
@@ -66,10 +85,11 @@ def build_export_index(iterator, megatron_model) -> list[McoreParamExport]:
     from .sparse_hf_export import SparseHFProbe
 
     del megatron_model  # The iterator owns the live model used by full export.
+    param_infos = iterator.record_directory()
     local_weights = iterator.local_weights()
     rank = torch.distributed.get_rank()
     index = []
-    for info in iterator.param_infos:
+    for info in param_infos:
         if not info.dtype.is_floating_point:
             raise ValueError(f"Sparse conversion requires floating weights: {info.name}")
         param = local_weights.get(info.name)
@@ -101,9 +121,6 @@ def build_export_index(iterator, megatron_model) -> list[McoreParamExport]:
     _exchange_slot_tables(index)
     if any(record.slots is None for record in index):
         raise ValueError("VIME sparse parameter directory contains an unowned row")
-    for record in index:
-        if record.contributes:
-            record.expert_coordinates = record.probe.expert_coordinates(record.param.shape, record.slots)
     return index
 
 
@@ -121,10 +138,7 @@ def _exchange_slot_tables(index: list[McoreParamExport]) -> None:
             local_rows.append(None)
             continue
         if rec.slots is None:
-            empty_idx = torch.empty(0, dtype=torch.int64, device=rec.param.device)
-            empty_val = torch.empty(0, dtype=rec.param.dtype, device=rec.param.device)
-            slots, *_ = mcore_hf_delta_entry(rec, empty_idx, empty_val)
-            rec.slots = slots
+            rec.slots, rec.coordinates = rec.probe.discover_slots(rec.param)
         local_rows.append((rec.slots, rec.param.dtype))
 
     group = get_gloo_group()
@@ -150,6 +164,8 @@ def _exchange_slot_tables(index: list[McoreParamExport]) -> None:
             raise ValueError(f"directory row {k} has inconsistent owner dtypes: {dtypes}")
         rec.dtype = next(iter(dtypes), None)
         rec.slots = [(n, tuple(shape)) for (n, shape) in union.keys()] if union else None
+        if local_rows[k] is None or local_rows[k][0] != rec.slots:
+            rec.coordinates = None
 
 
 def mcore_hf_delta_entry(
@@ -160,7 +176,7 @@ def mcore_hf_delta_entry(
     """Convert one parameter's shard-local delta into its final HF-coordinate
     entry ``(slots, dtype_str, counts, hf_idx, hf_val)``.
 
-    Known expert layouts translate sorted indices directly. The fallback
+    Known layouts translate sorted indices directly. The fallback
     scatters the delta into a NaN buffer of the LOCAL shard shape (exactly what
     the native VIME converter receives), runs the comm-stubbed probe -- real
     group sizes, gathers synthesized locally, so the mapping executes its real
@@ -192,8 +208,8 @@ def mcore_hf_delta_entry(
             torch.empty(0, dtype=lval.dtype, device=lval.device),
         )
 
-    if rec.expert_coordinates is not None:
-        return cached, dtype_str, *rec.expert_coordinates.convert(lidx, lval)
+    if rec.coordinates is not None:
+        return cached, dtype_str, *rec.coordinates.convert(lidx, lval)
 
     buf = torch.full(tuple(rec.param.shape), float("nan"), dtype=lval.dtype, device=lval.device)
     if lidx.numel():
@@ -204,9 +220,7 @@ def mcore_hf_delta_entry(
     key = rec.megatron_name
     slots = rec.slots
     if slots is None:
-        # only reachable from the index-build exchange itself, which probes a
-        # zero delta to reveal this rank's local list before the row unions
-        # are installed on the recs; steady entries always find rec.slots.
+        # A caller without a prebuilt directory can infer its local slots here.
         slots = [(n, tuple(int(x) for x in t.shape)) for n, t in outs.items()]
     unknown = set(outs) - {n for n, _ in slots}
     assert (

@@ -453,7 +453,9 @@ def test_offload_index_refresh_preserves_layout_and_snapshots(monkeypatch):
     instance._sync_update_state = lambda error: (error is not None, False)
     old = torch.nn.Parameter(torch.ones(2))
     restored = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
-    record = SimpleNamespace(megatron_name="weight", param=old, gather_group=object(), slots=[("weight", (2,))])
+    record = megatron_delta_export.McoreParamExport(
+        "weight", old, None, gather_group=object(), slots=[("weight", (2,))]
+    )
     instance._index = [record]
     instance._gather_workspaces = {("retired-group", "float32"): object()}
     instance._snapshots = {"weight": old.detach().clone()}
@@ -509,12 +511,15 @@ def test_suspended_baseline_requires_same_receiver_version(monkeypatch, scenario
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("restored", [None, torch.ones(3), torch.ones(2, dtype=torch.float64)])
+@pytest.mark.parametrize("restored", [None, torch.ones(3), torch.ones(2, dtype=torch.float64), torch.ones(2)])
 def test_offload_layout_changes_cannot_reuse_cached_slots(restored):
     instance = _make_updater(offload_train=True)
     instance._sync_update_state = lambda error: (error is not None, False)
-    record = SimpleNamespace(megatron_name="weight", param=torch.ones(2), gather_group=dist.group.WORLD)
+    record = megatron_delta_export.McoreParamExport("weight", torch.ones(2), None, gather_group=dist.group.WORLD)
     instance._index = [record]
+    if restored is not None and restored.shape == record.param.shape and restored.dtype == record.param.dtype:
+        restored.tensor_model_parallel = True
+        restored.partition_dim = 0
     instance._iterator = SimpleNamespace(local_weights=lambda: {} if restored is None else {"weight": restored})
     with pytest.raises(ValueError, match="layout changed"):
         instance._ensure_export_index()
@@ -737,7 +742,7 @@ def _run_offload_refresh_failure_regression():
     rank = dist.get_rank()
     instance = _make_updater(offload_train=True)
     param = torch.ones(2, device="npu")
-    record = SimpleNamespace(megatron_name="weight", param=param, gather_group=dist.group.WORLD)
+    record = megatron_delta_export.McoreParamExport("weight", param, None, gather_group=dist.group.WORLD)
     instance._index = [record]
     instance._iterator = SimpleNamespace(local_weights=lambda: {} if rank == 1 else {"weight": param})
     with pytest.raises(ValueError if rank == 1 else RuntimeError):
@@ -1363,6 +1368,165 @@ def test_coordinates_match_full_native_conversion(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("model", ["qwen3moe", "llama", "deepseekv3"])
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "name,shape,dim",
+    [
+        ("embedding.word_embeddings.weight", (12, 4), 0),
+        ("decoder.layers.3.self_attention.linear_proj.weight", (5, 12), 1),
+        ("decoder.final_layernorm.weight", (4,), None),
+    ],
+)
+def test_coordinates_plain_tp_matches_full_export(
+    coordinate_converter, monkeypatch, model, tp_size, dtype, name, shape, dim
+):
+    probe_module, _, converter = coordinate_converter
+    args = SimpleNamespace(vocab_size=5, hidden_size=4, num_attention_heads=2, num_query_groups=2)
+    name = "module.module." + name
+    export = importlib.import_module("vime.backends.megatron_utils.delta_sync.megatron_delta_export")
+    attrs = {
+        "tensor_model_parallel": True,
+        "partition_dim": dim,
+        "parallel_mode": "duplicated" if dim is None else None,
+    }
+    info = SimpleNamespace(name=name, attrs=attrs)
+    full = torch.arange(torch.Size(shape).numel(), dtype=dtype).reshape(shape)
+    before = dict(converter.convert_to_hf(args, model, name, full, None))
+    reconstructed = {key: value.clone() for key, value in before.items()}
+    shards = [full] if dim is None else full.chunk(tp_size, dim)
+    updated = []
+    for rank, shard in enumerate(shards):
+        probe = probe_module.SparseHFProbe(args, model, info, rank, tp_size)
+        with torch.inference_mode():
+            slots, layout = probe.discover_slots(shard)
+        assert layout is not None
+        record = export.McoreParamExport(name, shard, probe, slots=slots, coordinates=layout)
+        indices = torch.arange(shard.numel())
+        values = -shard.flatten() - 1
+        values[0] = -0.0
+        # NaN marks an absent change; leave this input position at its previous value.
+        values[1] = torch.nan
+        updated.append(torch.where(values.isnan(), shard.flatten(), values).reshape(shard.shape))
+        with monkeypatch.context() as patch:
+            patch.setattr(probe, "megatron_to_hf", lambda _: pytest.fail("unexpected dense delta conversion"))
+            keys, _, counts, coordinates, payload = export.mcore_hf_delta_entry(record, indices, values)
+        assert counts.tolist() == [coordinates.numel()] and coordinates.dtype == torch.int32
+        reconstructed[keys[0][0]].view(-1)[coordinates.long()] = payload
+    expected = dict(
+        converter.convert_to_hf(args, model, name, updated[0] if dim is None else torch.cat(updated, dim), None)
+    )
+    for key, tensor in expected.items():
+        assert torch.equal(tensor.contiguous().view(torch.uint8), reconstructed[key].contiguous().view(torch.uint8))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("transform", ["transpose", "offset", "copy", "negate_in_place", "multiple", "sections"])
+def test_coordinates_plain_tp_rejects_other_layouts(coordinate_converter, monkeypatch, transform):
+    probe_module, _, converter = coordinate_converter
+    attrs = {"tensor_model_parallel": True, "partition_dim": 0}
+    if transform == "sections":
+        attrs["partition_sections"] = (2, 2)
+    probe = probe_module.SparseHFProbe(None, "custom", SimpleNamespace(name="projection", attrs=attrs), 1, 2)
+    transforms = {
+        "transpose": lambda t: [("out", t.T)],
+        "offset": lambda t: [("out", t[1:])],
+        "copy": lambda t: [("out", t.flip([0]))],
+        "negate_in_place": lambda t: [("out", t.neg_())],
+        "multiple": lambda t: [("left", t[:2]), ("right", t[2:])],
+        "sections": lambda t: [("out", t)],
+    }
+    monkeypatch.setattr(
+        converter, "convert_to_hf", lambda args, model, name, tensor, **kw: transforms[transform](tensor)
+    )
+    _, layout = probe.discover_slots(torch.ones(2, 4))
+    assert layout is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("extra_slot", [False, True])
+def test_coordinates_plain_tp_directory_checks_global_slots(coordinate_converter, monkeypatch, extra_slot):
+    probe_module, _, _ = coordinate_converter
+    from vime.utils import distributed_utils
+
+    export = importlib.import_module("vime.backends.megatron_utils.delta_sync.megatron_delta_export")
+    name = "module.module.embedding.word_embeddings.weight"
+    info = SimpleNamespace(name=name, attrs={"tensor_model_parallel": True, "partition_dim": 0})
+    probe = probe_module.SparseHFProbe(SimpleNamespace(vocab_size=6), "qwen3", info, 0, 2)
+    record = export.McoreParamExport(name, torch.zeros(4, 2), probe)
+    monkeypatch.setattr(distributed_utils, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda **kw: 2)
+
+    def exchange(out, local, **kw):
+        slots, dtype = local[0]
+        out[:] = [local, [(slots + [("other", (1,))] if extra_slot else slots, dtype)]]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", exchange)
+    export._exchange_slot_tables([record])
+    assert record.slots[0] == ("model.embed_tokens.weight", (6, 2))
+    assert (record.coordinates is None) == extra_slot
+
+
+@pytest.mark.unit
+def test_coordinates_rerecord_partition_after_layout_change(coordinate_converter, monkeypatch):
+    probe_module, _, _ = coordinate_converter
+    from vime.utils import distributed_utils
+
+    export = importlib.import_module("vime.backends.megatron_utils.delta_sync.megatron_delta_export")
+    name = "module.module.decoder.layers.0.self_attention.linear_proj.weight"
+    args = SimpleNamespace(vocab_size=8, hidden_size=4, num_attention_heads=2, num_query_groups=2)
+    active = {}
+    iterator = probe_module.SparseHFExporter(args, [], model_name="llama", quantization_config=None)
+    monkeypatch.setattr(iterator, "local_weights", lambda: active)
+    directory_calls = []
+
+    def open_directory(*args, **kwargs):
+        param = active[name]
+        directory_calls.append(param.partition_dim)
+        info = SimpleNamespace(
+            name=name,
+            dtype=param.dtype,
+            src_rank=1,
+            attrs={"tensor_model_parallel": True, "partition_dim": param.partition_dim},
+        )
+        return SimpleNamespace(megatron_local_param_info_buckets=[[info]])
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vime.backends.megatron_utils.update_weight.hf_weight_iterator_direct",
+        SimpleNamespace(HfWeightIteratorDirect=open_directory),
+    )
+    mpu = sys.modules["megatron.core.parallel_state"]
+    monkeypatch.setattr(sys.modules["megatron.core"], "parallel_state", mpu)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda **kw: 0, raising=False)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+    monkeypatch.setattr(distributed_utils, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda **kw: 2)
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_object", lambda out, items, **kw: out.__setitem__(slice(None), [items, items])
+    )
+
+    for dim, shape, expected_offset in [(0, (2, 4), 8), (1, (4, 2), 2)]:
+        param = torch.zeros(shape)
+        param.tensor_model_parallel = True
+        param.partition_dim = dim
+        active[name] = param
+        (record,) = export.build_export_index(iterator, [])
+        assert record.slots == [("model.layers.0.self_attn.o_proj.weight", (4, 4))]
+        for value in [3.0, -0.0]:
+            _, _, counts, indices, _ = export.mcore_hf_delta_entry(record, torch.tensor([0]), torch.tensor([value]))
+            assert counts.tolist() == [1] and indices.tolist() == [expected_offset]
+        # In-place attribute changes invalidate the recorded layout even when the
+        # parameter object, shape and dtype are unchanged.
+        param.partition_dim = 1 - dim
+        assert record.shard_layout(param) != record.local_layout
+    assert directory_calls == [0, 1]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("projection,partition_dim", [(1, 0), (2, 0), (2, 1)])
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -1391,9 +1555,9 @@ def test_coordinates_expert_deltas_match_dense_probe(
         assert layout is not None
         # Test every position, a pair straddling the FC1 split, and an empty delta.
         for selection in (indices, indices[11:13], indices[:0], indices[2:3]):
-            row.expert_coordinates = None
+            row.coordinates = None
             expected = export.mcore_hf_delta_entry(row, selection, values[selection])
-            row.expert_coordinates = layout
+            row.coordinates = layout
             with monkeypatch.context() as patch:
                 patch.setattr(probe, "megatron_to_hf", lambda _: pytest.fail("dense probe on expert fast path"))
                 actual = export.mcore_hf_delta_entry(row, selection, values[selection])
@@ -1484,7 +1648,7 @@ def test_coordinates_directory_retains_shards_and_deduplicates_replicas(
         args=SimpleNamespace(),
         model_name="qwen3moe",
         hf_vocab_size=4,
-        param_infos=[info],
+        record_directory=lambda: [info],
         local_weights=lambda: {name: torch.zeros(4)} if local else {},
     )
     (record,) = export.build_export_index(iterator, [])
