@@ -13,14 +13,15 @@
 # limitations under the License.
 """Export local shard deltas through VIME's ordinary HF conversion rules.
 
-NaN placeholder shards preserve coordinate layout without dense inter-rank
-weight gathers. Only floating, unquantized value-preserving layouts are supported.
-Probe buffers and output scans remain dense and can grow with TP size.
+Record the native conversion during initial slot discovery and replay its
+element-preserving operations on changed positions. Unrecorded layouts use
+local NaN probes, whose temporary buffers can grow with TP size.
 """
 
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -28,11 +29,57 @@ import torch
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
-    from .sparse_hf_export import ShardCoordinates
+    from .coordinate_replay import CoordinateReplay
 
 logger = logging.getLogger(__name__)
 
 _DTYPE_INT = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+_MISSING = object()
+
+
+class _RecordedArguments:
+    """Observe the settings used by native conversion, including absent optional fields."""
+
+    def __init__(self, args):
+        self._args = args
+        self._settings = {}
+
+    def __getattr__(self, name):
+        value = getattr(self._args, name, _MISSING)
+        if name not in self._settings:
+            self._settings[name] = _MISSING if value is _MISSING else deepcopy(value)
+        if value is _MISSING:
+            raise AttributeError(name)
+        return value
+
+    def changed(self, args):
+        return any(getattr(args, name, _MISSING) != value for name, value in self._settings.items())
+
+
+class ExportLayout:
+    def __init__(self, iterator, local_weights):
+        self.arguments = _RecordedArguments(iterator.args)
+        self.model_name = iterator.model_name
+        self.local_names = frozenset(local_weights)
+        self.topology = self._topology()
+
+    @staticmethod
+    def _topology():
+        from megatron.core import parallel_state as mpu
+
+        return tuple(
+            (getattr(mpu, f"get_{axis}_parallel_rank")(), getattr(mpu, f"get_{axis}_parallel_world_size")())
+            for axis in ("tensor_model", "pipeline_model", "expert_model", "expert_tensor")
+        ) + (mpu.get_data_parallel_rank(with_context_parallel=True), mpu.get_expert_data_parallel_rank())
+
+    def changed(self, iterator, index, local_weights):
+        return (
+            self.model_name != iterator.model_name
+            or self.topology != self._topology()
+            or self.local_names != local_weights.keys()
+            or self.arguments.changed(iterator.args)
+            or any(r.shard_layout(local_weights.get(r.megatron_name)) != r.local_layout for r in index)
+        )
 
 
 @dataclass
@@ -51,7 +98,7 @@ class McoreParamExport:
     slots: list | None = None
     # Owner dtype shared with PP placeholders to preserve gather queue order.
     dtype: torch.dtype | None = None
-    coordinates: ShardCoordinates | None = None
+    coordinates: CoordinateReplay | None = None
     local_layout: tuple | None = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -87,6 +134,7 @@ def build_export_index(iterator, megatron_model) -> list[McoreParamExport]:
     del megatron_model  # The iterator owns the live model used by full export.
     param_infos = iterator.record_directory()
     local_weights = iterator.local_weights()
+    layout = ExportLayout(iterator, local_weights)
     rank = torch.distributed.get_rank()
     index = []
     for info in param_infos:
@@ -109,7 +157,7 @@ def build_export_index(iterator, megatron_model) -> list[McoreParamExport]:
                 megatron_name=info.name,
                 param=param,
                 probe=(
-                    SparseHFProbe(iterator.args, iterator.model_name, info, tp_rank, tp_size)
+                    SparseHFProbe(iterator.args, iterator.model_name, info, tp_rank, tp_size, layout.arguments)
                     if param is not None
                     else None
                 ),
@@ -121,6 +169,7 @@ def build_export_index(iterator, megatron_model) -> list[McoreParamExport]:
     _exchange_slot_tables(index)
     if any(record.slots is None for record in index):
         raise ValueError("VIME sparse parameter directory contains an unowned row")
+    iterator.recorded_layout = layout
     return index
 
 
@@ -131,15 +180,24 @@ def _exchange_slot_tables(index: list[McoreParamExport]) -> None:
     on every rank, including rows with no local changes or only replicated data.
     """
     from vime.utils.distributed_utils import get_gloo_group
+    from .coordinate_replay import CoordinateRecorder, CoordinateReplay
 
-    local_rows: list = []
-    for rec in index:
-        if rec.param is None:
-            local_rows.append(None)
+    recorder = CoordinateRecorder()
+    for owner, rec in enumerate(index):
+        if rec.param is None or rec.slots is not None:
             continue
-        if rec.slots is None:
-            rec.slots, rec.coordinates = rec.probe.discover_slots(rec.param)
-        local_rows.append((rec.slots, rec.param.dtype))
+        slots, plans = rec.probe.record_outputs(rec.param, recorder, owner)
+        if plans is None:
+            rec.slots = slots
+            continue
+        # Some native converters buffer several Megatron parameters before emitting
+        # one HF tensor. Route each recorded path back to its original source row.
+        rec.slots = []
+        for source, plan in plans.items():
+            row = index[source]
+            row.slots.extend(slots)
+            row.coordinates = plan if row.coordinates is None else CoordinateReplay(row.coordinates.slots + plan.slots)
+    local_rows = [None if rec.param is None else (rec.slots, rec.param.dtype) for rec in index]
 
     group = get_gloo_group()
     world = torch.distributed.get_world_size(group=group)

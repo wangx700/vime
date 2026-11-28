@@ -28,8 +28,8 @@ VIME exports weights into HF checkpoint coordinates, tracks shard snapshots,
 gathers changed entries in a consistent order, and manages update versions.
 Full export and sparse coordinate conversion use the same `convert_to_hf()` rules.
 
-Coordinate conversion requires dense temporary buffers and output scans;
-temporary memory can grow with TP size. Supported weights are unquantized
+Layout discovery and the fallback converter use dense temporary buffers
+whose memory can grow with TP size. Supported weights are unquantized
 floating-point tensors with value-preserving conversion. Draft/MTP weights
 are unsupported. Validate sparse reconstruction against full export when
 adding a model layout.
@@ -85,12 +85,13 @@ original order. This applies to both the seed and later deltas. The batch budget
 is `--update-weight-buffer-size` in bytes. Install the same sparse wire batching
 patch on trainers and rollout workers before enabling the option.
 
-When building the export index, the trainer records the HF slots for its PP
-layers and EP experts. For an ordinary row or column TP shard whose HF output
-preserves element order, later deltas map only the changed local offsets.
-Vocabulary padding outside the exported prefix is discarded. The mapping and
-shard snapshots belong to that training layout. Start a new full seed when
-reconfiguring parallelism.
+When building the export index, the trainer records how each local shard maps
+to HF tensors during the TP merge and model conversion. Slicing, reshaping,
+permuting and concatenating become operations on flat indices. Later deltas
+apply these operations to changed positions, including for fused QKV and
+expert projections. An unrecorded layout uses the existing placeholder
+conversion. If the shard geometry, parallel layout or conversion settings
+change on any rank, all ranks rebuild the index and publish a fresh full seed.
 
 The first update uses Seed, and subsequent updates use Diff while the baseline is valid.
 On reconnection, VIME resumes Diff only if an explicit

@@ -141,6 +141,7 @@ class UpdateWeightFromSparseHCCL:
             quantization_config=quantization_config,
         )
         self._index = None
+        self._recorded_layout = None
         self._snapshots: dict[str, torch.Tensor] = {}
         self._seeded = False
         self._payload_started = False
@@ -183,6 +184,7 @@ class UpdateWeightFromSparseHCCL:
         if not resume:
             self._snapshots.clear()
             self._index = None
+            self._recorded_layout = None
         self.rollout_engines = list(rollout_engines)
         gpu_counts = list(engine_gpu_counts or [self.args.rollout_num_gpus_per_engine] * len(self.rollout_engines))
         self._engine_gpu_counts = gpu_counts
@@ -266,15 +268,17 @@ class UpdateWeightFromSparseHCCL:
                 failed, _ = self._sync_update_state(error)
                 if failed:
                     self._raise_synchronized_error(error, "export-index refresh")
-                if any(record.gather_group is not dist.group.WORLD for record in self._index):
-                    self._gather_workspaces.clear()
-                for record in self._index:
-                    record.param = local_weights.get(record.megatron_name)
-                    # None means local-only to _GatherQueue, so retain an
-                    # explicit group and refresh it after wake_up recreates WORLD.
-                    record.gather_group = dist.group.WORLD
+                self._bind_live_weights(local_weights)
             return
         self._index = build_export_index(self._iterator, self.model)
+        self._recorded_layout = self._iterator.recorded_layout
+
+    def _bind_live_weights(self, local_weights):
+        if any(record.gather_group is not dist.group.WORLD for record in self._index):
+            self._gather_workspaces.clear()
+        for record in self._index:
+            record.param = local_weights.get(record.megatron_name)
+            record.gather_group = dist.group.WORLD
 
     def _begin_update(self) -> None:
         if dist.get_rank() != 0:
@@ -296,10 +300,10 @@ class UpdateWeightFromSparseHCCL:
         torch.accelerator.synchronize()
         ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
 
-    def _sync_update_state(self, error: BaseException | None) -> tuple[bool, bool]:
-        """Replace the existing phase barrier with synchronized failure state."""
+    def _sync_update_state(self, error: BaseException | None, *, flag: bool | None = None) -> tuple[bool, bool]:
+        """Reduce failure and the phase flag together, defaulting to payload publication."""
         state = torch.tensor(
-            [int(error is not None), int(self._payload_started)],
+            [int(error is not None), int(self._payload_started if flag is None else flag)],
             dtype=torch.int32,
         )
         dist.all_reduce(state, op=dist.ReduceOp.MAX, group=get_gloo_group())
@@ -422,12 +426,17 @@ class UpdateWeightFromSparseHCCL:
             self.connect_rollout_engines(self.rollout_engines, None, engine_gpu_counts=self._engine_gpu_counts)
         self.weight_version += 1
         self._payload_started = False
+        local_weights = None
+        layout_changed = False
         begin_error: BaseException | None = None
         try:
             self._begin_update()
+            if self._recorded_layout is not None:
+                local_weights = self._iterator.local_weights()
+                layout_changed = self._recorded_layout.changed(self._iterator, self._index, local_weights)
         except BaseException as error:
             begin_error = error
-        failed, _ = self._sync_update_state(begin_error)
+        failed, layout_changed = self._sync_update_state(begin_error, flag=layout_changed)
         if failed:
             self._recover_before_payload()
             dist.barrier(group=get_gloo_group())
@@ -435,7 +444,16 @@ class UpdateWeightFromSparseHCCL:
 
         phase_error: BaseException | None = None
         try:
-            self._ensure_export_index()
+            if layout_changed:
+                self._index = self._recorded_layout = None
+                self._snapshots.clear()
+                self._gather_workspaces.clear()
+                self._seeded = False
+                self._requires_full_seed = True
+            if local_weights is None or layout_changed:
+                self._ensure_export_index()
+            else:
+                self._bind_live_weights(local_weights)
             validate_export_weights(self._index)
             if self._requires_full_seed:
                 self._seeded = False
