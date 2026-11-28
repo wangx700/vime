@@ -79,6 +79,12 @@ Deltas are always zstd-compressed (level 1); profiling showed it dominates lz4 /
 
 ### Sparse HCCL
 
+With `--sparse-hccl-packed`, the sender broadcasts one int32 index buffer per
+batch and one value buffer per dtype. Each worker applies the patches in their
+original order. This applies to both the seed and later deltas. The batch budget
+is `--update-weight-buffer-size` in bytes. Install the same sparse wire batching
+patch on trainers and rollout workers before enabling the option.
+
 The first update uses Seed, and subsequent updates use Diff while the baseline is valid.
 On reconnection, VIME resumes Diff only if an explicit
 suspension preserved a valid baseline, the rollout engines have the same actor IDs

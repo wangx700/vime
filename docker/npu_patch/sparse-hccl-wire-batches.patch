@@ -1,0 +1,219 @@
+diff --git a/vllm/distributed/weight_transfer/sparse_nccl_engine.py b/vllm/distributed/weight_transfer/sparse_nccl_engine.py
+index f9233516a..e5cebf813 100644
+--- a/vllm/distributed/weight_transfer/sparse_nccl_engine.py
++++ b/vllm/distributed/weight_transfer/sparse_nccl_engine.py
+@@ -7,7 +7,8 @@ weight loader maps them to rank-local runtime parameters, including TP shards an
+ packed parameters.
+ """
+ 
+-from collections.abc import Iterable
++import traceback
++from collections.abc import Iterable, Iterator
+ from concurrent.futures import ThreadPoolExecutor
+ from contextlib import nullcontext
+ from dataclasses import asdict, dataclass
+@@ -66,8 +67,9 @@ class SparseNCCLTrainerInitInfo(TrainerInitInfo):
+     """Trainer-side init info for the sparse NCCL weight transfer backend.
+ 
+     Same rendezvous shape as the dense NCCL backend (the sender opens its
+-    endpoint as NCCL rank 0), but with no packed wire params: sparse transfers
+-    are never packed. `backend` is the factory dispatch key."""
++    endpoint as NCCL rank 0), with optional batching declared per update.
++    `backend` is the factory dispatch key.
++    """
+ 
+     backend: ClassVar[str] = "sparse_nccl"
+ 
+@@ -86,7 +88,12 @@ class SparseNCCLWeightTransferUpdateInfo(WeightTransferUpdateInfo):
+     num_updates_list: list[int]
+     """Number of sparse entries to receive for each parameter in ``names``."""
+ 
++    wire_batch_bytes: int = 0
++    """Batch budget in bytes. Zero selects broadcasts per patch."""
++
+     def __post_init__(self) -> None:
++        if self.wire_batch_bytes < 0:
++            raise ValueError("wire_batch_bytes must be nonnegative")
+         num_params = len(self.names)
+         if len(self.dtype_names) != num_params:
+             raise ValueError(
+@@ -108,6 +115,26 @@ class SparseNCCLWeightTransferUpdateInfo(WeightTransferUpdateInfo):
+         if any(num_updates < 0 for num_updates in self.num_updates_list):
+             raise ValueError("Sparse `num_updates_list` entries must be non-negative")
+ 
++    def batches(self) -> Iterator[slice]:
++        """Split the patches into consecutive batches of at most `wire_batch_bytes`.
++
++        A patch larger than the limit is a batch by itself.
++        """
++        start = 0
++        batch_bytes = 0
++        for i, (dtype_name, num_updates) in enumerate(
++            zip(self.dtype_names, self.num_updates_list, strict=True)
++        ):
++            patch_bytes = num_updates * (
++                torch.int32.itemsize + getattr(torch, dtype_name).itemsize
++            )
++            if i > start and batch_bytes + patch_bytes > self.wire_batch_bytes:
++                yield slice(start, i)
++                start = i
++                batch_bytes = 0
++            batch_bytes += patch_bytes
++        yield slice(start, len(self.names))
++
+ 
+ class SparseNCCLWeightTransferEngine(
+     WeightTransferEngine[NCCLWeightTransferInitInfo, SparseNCCLWeightTransferUpdateInfo]
+@@ -160,6 +187,9 @@ class SparseNCCLWeightTransferEngine(
+         device = self.model_update_group.device
+         with torch.accelerator.device_index(device.index):
+             stream = torch.cuda.current_stream(device=device)
++            if update_info.wire_batch_bytes:
++                self._receive_wire_batches(update_info, device, stream)
++                return
+             patches = []
+             for name, dtype_name, shape, num_updates in zip(
+                 update_info.names,
+@@ -184,6 +214,60 @@ class SparseNCCLWeightTransferEngine(
+                 )
+             load_checkpoint_weight_patches(self.model, patches)
+ 
++    def _receive_wire_batches(
++        self,
++        update_info: SparseNCCLWeightTransferUpdateInfo,
++        device: torch.device,
++        stream: torch.Stream,
++    ) -> None:
++        assert self.model_update_group is not None
++        failure: Exception | None = None
++        for batch in update_info.batches():
++            dtypes = [getattr(torch, name) for name in update_info.dtype_names[batch]]
++            counts = update_info.num_updates_list[batch]
++            indices = torch.empty(sum(counts), dtype=torch.int32, device=device)
++            self.model_update_group.broadcast(indices, src=0, stream=stream)
++            # One run of values per dtype, in order of first appearance.
++            values_by_dtype: dict[torch.dtype, Iterator[torch.Tensor]] = {}
++            for dtype in dict.fromkeys(dtypes):
++                sizes = [
++                    count
++                    for count, patch_dtype in zip(counts, dtypes, strict=True)
++                    if patch_dtype == dtype
++                ]
++                values = torch.empty(sum(sizes), dtype=dtype, device=device)
++                self.model_update_group.broadcast(values, src=0, stream=stream)
++                values_by_dtype[dtype] = iter(values.split(sizes))
++            # After a failure, keep receiving so every broadcast is matched.
++            if failure is not None:
++                continue
++            try:
++                load_checkpoint_weight_patches(
++                    self.model,
++                    [
++                        CheckpointWeightPatch(
++                            name=name,
++                            shape=tuple(shape),
++                            dtype=dtype,
++                            values=next(values_by_dtype[dtype]),
++                            indices=patch_indices,
++                        )
++                        for name, shape, dtype, patch_indices in zip(
++                            update_info.names[batch],
++                            update_info.shapes[batch],
++                            dtypes,
++                            indices.split(counts),
++                            strict=True,
++                        )
++                    ],
++                )
++            except Exception as e:
++                # Otherwise the traceback keeps the batch's tensors alive.
++                traceback.clear_frames(e.__traceback__)
++                failure = e
++        if failure is not None:
++            raise failure
++
+     def shutdown(self) -> None:
+         if self.model_update_group is not None:
+             self.model_update_group.destroy()
+@@ -210,6 +294,7 @@ class SparseNCCLTrainerWeightTransferEngine(
+     """
+ 
+     init_info_cls = SparseNCCLTrainerInitInfo
++    wire_batch_bytes: int = 0
+ 
+     def __init__(
+         self,
+@@ -242,8 +327,7 @@ class SparseNCCLTrainerWeightTransferEngine(
+             return engine
+ 
+         # Workers sit at rank_offset 1, after the single trainer sender rank 0.
+-        # Sparse transfers are never packed, so the worker keeps the unpacked
+-        # defaults on its init info.
++        # Sparse wire batching is negotiated in each update's metadata.
+         worker_init_info = NCCLWeightTransferInitInfo(
+             master_address=init_info.master_address,
+             master_port=init_info.master_port,
+@@ -316,27 +400,24 @@ class SparseNCCLTrainerWeightTransferEngine(
+                 ],
+                 shapes=[list(patch.full_shape) for patch in patches],
+                 num_updates_list=[patch.indices.numel() for patch in patches],
++                wire_batch_bytes=self.wire_batch_bytes,
+             )
+ 
+             # update_weights (workers receive) must run concurrently with the
+             # trainer-side broadcasts — both rendezvous inside the same NCCL calls.
++            metadata = asdict(update_info)
++            if not self.wire_batch_bytes:
++                del metadata["wire_batch_bytes"]
+             executor = ThreadPoolExecutor(max_workers=1)
+             try:
+-                future = executor.submit(
+-                    self.client.update_weights, asdict(update_info)
+-                )
++                future = executor.submit(self.client.update_weights, metadata)
+                 # Surface an RPC that failed before the worker entered NCCL rather
+                 # than broadcasting to a peer that will never receive.
+                 if future.done():
+                     future.result()
+                 stream = torch.cuda.current_stream()
+-                for patch in patches:
+-                    self.model_update_group.broadcast(
+-                        patch.indices, src=0, stream=stream
+-                    )
+-                    self.model_update_group.broadcast(
+-                        patch.values, src=0, stream=stream
+-                    )
++                for tensor in self._wire_tensors(patches, update_info):
++                    self.model_update_group.broadcast(tensor, src=0, stream=stream)
+                 future.result()  # surface inference-side errors
+             finally:
+                 # A failed broadcast can leave the RPC blocked in the matching
+@@ -344,6 +425,28 @@ class SparseNCCLTrainerWeightTransferEngine(
+                 executor.shutdown(wait=False, cancel_futures=True)
+             self._post_send_sync()
+ 
++    @staticmethod
++    def _wire_tensors(
++        patches: list[SparseWeightPatch],
++        update_info: SparseNCCLWeightTransferUpdateInfo,
++    ) -> Iterator[torch.Tensor]:
++        if not update_info.wire_batch_bytes:
++            for patch in patches:
++                yield patch.indices
++                yield patch.values
++            return
++        for batch in update_info.batches():
++            rows = patches[batch]
++            if len(rows) == 1:
++                yield rows[0].indices
++                yield rows[0].values
++                continue
++            yield torch.cat([row.indices for row in rows])
++            for dtype in dict.fromkeys(row.values.dtype for row in rows):
++                yield torch.cat(
++                    [row.values for row in rows if row.values.dtype == dtype]
++                )
++
+     @staticmethod
+     def _validate_patch(patch: SparseWeightPatch) -> None:
+         """Reject a malformed patch before starting the NCCL transfer."""

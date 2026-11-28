@@ -142,7 +142,11 @@ RUN if [ -n "$APTMIRROR" ];then sed -i "s@^\(deb.*\)https\?://[a-z0-9.-]*\.ubunt
 RUN git -C /vllm-workspace/vllm apply --check --whitespace=nowarn \
       /opt/npu_patch/vllm.patch && \
     git -C /vllm-workspace/vllm apply --whitespace=nowarn \
-      /opt/npu_patch/vllm.patch
+      /opt/npu_patch/vllm.patch && \
+    git -C /vllm-workspace/vllm apply --check --whitespace=nowarn \
+      /opt/npu_patch/sparse-hccl-wire-batches.patch && \
+    git -C /vllm-workspace/vllm apply --whitespace=nowarn \
+      /opt/npu_patch/sparse-hccl-wire-batches.patch
 
 RUN git -C /vllm-workspace/vllm-ascend apply --check --whitespace=nowarn \
       /opt/npu_patch/vllm-ascend.patch && \

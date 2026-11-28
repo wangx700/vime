@@ -60,9 +60,15 @@ PY
 
 Both packages are installed in editable mode in the base image. Apply the patches to their existing source trees:
 
+`sparse-hccl-wire-batches.patch` adapts vLLM commit `01548eecde` to the pinned
+sparse engine. Enable the batched wire format with `--sparse-hccl-packed`
+after applying this patch on both sides of the transfer.
+
 ```bash
 git -C /vllm-workspace/vllm apply --check "${PATCH_DIR}/vllm.patch"
 git -C /vllm-workspace/vllm apply "${PATCH_DIR}/vllm.patch"
+git -C /vllm-workspace/vllm apply --check "${PATCH_DIR}/sparse-hccl-wire-batches.patch"
+git -C /vllm-workspace/vllm apply "${PATCH_DIR}/sparse-hccl-wire-batches.patch"
 
 git -C /vllm-workspace/vllm-ascend apply --check "${PATCH_DIR}/vllm-ascend.patch"
 git -C /vllm-workspace/vllm-ascend apply "${PATCH_DIR}/vllm-ascend.patch"

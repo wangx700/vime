@@ -88,8 +88,88 @@ def _load_sparse_dependencies():
 
 @pytest.fixture(autouse=True)
 def sparse_dependencies(request):
-    if not {"coordinate_converter", "cpu_gather"}.intersection(request.fixturenames):
+    if not {"coordinate_converter", "cpu_gather", "packed_wire"}.intersection(request.fixturenames):
         _load_sparse_dependencies()
+
+
+@pytest.fixture
+def packed_wire(monkeypatch):
+    engine = pytest.importorskip("vllm.distributed.weight_transfer.sparse_nccl_engine")
+    if not hasattr(engine.SparseNCCLTrainerWeightTransferEngine, "wire_batch_bytes"):
+        pytest.skip("Requires the sparse wire batching patch")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda *_: nullcontext())
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    return engine
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("budget,fail_load", [(0, False), (28, False), (28, True), (128, False)])
+def test_sparse_hccl_wire_roundtrip(packed_wire, budget, fail_load):
+    """Replay the sender's broadcasts in the receiver and apply through the checkpoint loader."""
+    engine = packed_wire
+    patches = []
+    bf16, fp32, idx = torch.bfloat16, torch.float32, torch.int32
+    for name, dtype, indices, values in [
+        ("a", bf16, [2], [0]),
+        ("b", fp32, [5, 3], [4.5, 1.5]),
+        ("a", bf16, [2], [-2]),
+        ("c", bf16, [0, 1, 2, 3, 4, 5], [3, 4, 5, 6, 7, 8]),
+        ("b", fp32, [1, 4], [-3, -4]),
+    ]:
+        patches.append(
+            engine.SparseWeightPatch(name, torch.tensor(indices, dtype=idx), torch.tensor(values, dtype=dtype), (6,))
+        )
+
+    metadata, wire = {}, []
+    sender = engine.SparseNCCLTrainerWeightTransferEngine(client=SimpleNamespace(update_weights=metadata.update))
+    sender.wire_batch_bytes = budget
+    sender.model_update_group = SimpleNamespace(
+        device=torch.device("cpu"), broadcast=lambda tensor, **kw: wire.append(tensor.clone())
+    )
+    sender.send_weight_chunk(patches)
+    assert metadata.get("wire_batch_bytes", 0) == budget
+    assert ("wire_batch_bytes" in metadata) == bool(budget)
+    expected_wire = {
+        0: [(idx, 1), (bf16, 1), (idx, 2), (fp32, 2), (idx, 1), (bf16, 1), (idx, 6), (bf16, 6), (idx, 2), (fp32, 2)],
+        28: [(idx, 4), (bf16, 2), (fp32, 2), (idx, 6), (bf16, 6), (idx, 2), (fp32, 2)],
+        128: [(idx, 12), (bf16, 8), (fp32, 4)],
+    }
+    assert [(t.dtype, t.numel()) for t in wire] == expected_wire[budget]
+    assert sum(t.numel() * t.element_size() for t in wire) == 80
+
+    weights = {name: torch.full((6,), 9, dtype=dtype) for name, dtype in [("a", bf16), ("b", fp32), ("c", bf16)]}
+    expected = {name: weight.clone() for name, weight in weights.items()}
+    for patch in patches:
+        expected[patch.name][patch.indices.long()] = patch.values
+    loaded = []
+
+    def load_weights(rows):
+        for name, value in rows:
+            loaded.append(name)
+            if fail_load:
+                raise ValueError("injected checkpoint loader failure")
+            weights[name].copy_(value)
+
+    def receive(tensor, **kw):
+        sent = wire.pop(0)
+        assert sent.dtype == tensor.dtype and sent.shape == tensor.shape
+        tensor.copy_(sent)
+
+    receiver = object.__new__(engine.SparseNCCLWeightTransferEngine)
+    receiver.model = SimpleNamespace(load_weights=load_weights)
+    receiver.model_update_group = SimpleNamespace(device=torch.device("cpu"), broadcast=receive)
+    if fail_load:
+        with pytest.raises(ValueError, match="injected checkpoint loader failure"):
+            receiver.update_weights(metadata)
+        assert loaded == ["a"]
+    else:
+        receiver.update_weights(metadata)
+        assert loaded == [patch.name for patch in patches]
+        for name, tensor in expected.items():
+            torch.testing.assert_close(weights[name], tensor, rtol=0, atol=0)
+    assert not wire
 
 
 TP = 2

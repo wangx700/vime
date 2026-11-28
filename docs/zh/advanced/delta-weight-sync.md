@@ -64,6 +64,10 @@ delta 始终用 zstd（level 1）压缩；profiling 显示对这类数据它在 
 
 ### Sparse HCCL
 
+开启 `--sparse-hccl-packed` 后，每批只广播一次 int32 索引，每种 dtype 再广播一次值。
+各 rollout worker 按原顺序应用 patch。首次 seed 和后续 delta 都走这条路径，
+每批字节预算由 `--update-weight-buffer-size` 指定。启用前，训练端和 rollout 端需安装相同的打包补丁。
+
 首次更新执行 Seed，后续更新在基准有效时执行 Diff。
 重连时，只有显式挂起时保存了有效基准、rollout 引擎的 actor ID 及顺序均未变化，
 且训练端和每个引擎的权重版本仍与保存的版本一致，VIME 才会复用基准并继续执行 Diff。

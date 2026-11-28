@@ -609,6 +609,11 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--sparse-hccl-packed",
+                action="store_true",
+                help="Group sparse HCCL patch indices and values into broadcasts within --update-weight-buffer-size.",
+            )
+            parser.add_argument(
                 "--update-weight-delta-batch-diff",
                 type=int,
                 default=32,
@@ -2541,6 +2546,11 @@ def vime_validate_args(args):
             args.save_interval = 1
         if args.update_weight_mode != "full" or args.update_weight_transport != "disk":
             raise ValueError("--release-train requires --update-weight-mode=full and --update-weight-transport=disk.")
+    if getattr(args, "sparse_hccl_packed", False):
+        if args.update_weight_transport != "sparse_hccl":
+            raise ValueError("--sparse-hccl-packed requires --update-weight-transport=sparse_hccl.")
+        if args.update_weight_buffer_size <= 0:
+            raise ValueError("--sparse-hccl-packed requires a positive --update-weight-buffer-size.")
     if args.update_weight_transport == "sparse_hccl":
         from vime.platforms import current_platform
 

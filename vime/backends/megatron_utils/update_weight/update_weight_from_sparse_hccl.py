@@ -128,6 +128,10 @@ class UpdateWeightFromSparseHCCL:
         quantization_config: dict[str, int | str | list[str]] | None,
     ) -> None:
         self.args = args
+        if getattr(args, "sparse_hccl_packed", False) and not hasattr(
+            SparseHCCLTrainerWeightTransferEngine, "wire_batch_bytes"
+        ):
+            raise RuntimeError("--sparse-hccl-packed requires the sparse wire batching patch on trainers and workers.")
         self.model = model
         self.weight_version = 0
         self._iterator = SparseHFExporter(
@@ -209,6 +213,8 @@ class UpdateWeightFromSparseHCCL:
                 init_info,
                 client=self._client,
             )
+            if getattr(self.args, "sparse_hccl_packed", False):
+                self._trainer.wire_batch_bytes = self.args.update_weight_buffer_size
         dist.barrier(group=get_gloo_group())
 
     def disconnect_rollout_engines(self) -> None:

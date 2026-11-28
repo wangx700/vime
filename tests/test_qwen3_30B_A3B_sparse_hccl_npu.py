@@ -3,6 +3,7 @@
 MODEL_PATH and PROMPT_DATA_PATH reuse local inputs. SPARSE_HCCL_RESULT_DIR
 stores an independent full checkpoint, sync metrics and both inference results.
 SPARSE_HCCL_BASELINE_PROMPT selects the prompt (default: a short arithmetic task).
+Set SPARSE_HCCL_PACKED=1 to batch the seed and delta broadcasts.
 Token IDs and every generated-token logprob must match exactly; no tolerance.
 Run two resident GRPO rounds, or one actor-only offload round with --offload-train.
 """
@@ -97,6 +98,8 @@ def execute(*, offload_train=False):
     )
 
     update_weight_args = "--update-weight-mode delta --update-weight-transport sparse_hccl --update-weight-delta-batch-diff 32 --update-weight-delta-batch-gather 32 "
+    if os.environ.get("SPARSE_HCCL_PACKED") == "1":
+        update_weight_args += "--sparse-hccl-packed "
 
     model_args = "--attention-dropout 0.0 --hidden-dropout 0.0 --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --attention-backend flash --use-flash-attn --no-gradient-accumulation-fusion "
 
@@ -487,7 +490,8 @@ def test_exact_inference_comparison():
 @pytest.mark.unit
 @pytest.mark.parametrize("ray_running", [False, True])
 @pytest.mark.parametrize("offload_train", [False, True])
-def test_comparison_launcher_uses_custom_driver(monkeypatch, ray_running, offload_train):
+@pytest.mark.parametrize("packed", [False, True])
+def test_comparison_launcher_uses_custom_driver(monkeypatch, ray_running, offload_train, packed):
     from vime.utils.external_utils import launch
 
     commands = []
@@ -500,6 +504,7 @@ def test_comparison_launcher_uses_custom_driver(monkeypatch, ray_running, offloa
         subprocess, "run", lambda *args, **kwargs: types.SimpleNamespace(returncode=0 if ray_running else 1)
     )
     monkeypatch.setenv("VIME_SCRIPT_EXTERNAL_RAY", "0")
+    monkeypatch.setenv("SPARSE_HCCL_PACKED", "1" if packed else "0")
     execute(offload_train=offload_train)
     assert len(commands) == (1 if ray_running else 2)
     if not ray_running:
@@ -507,6 +512,7 @@ def test_comparison_launcher_uses_custom_driver(monkeypatch, ray_running, offloa
     assert "-- python3 tests/test_qwen3_30B_A3B_sparse_hccl_npu.py --e2e-worker " in commands[-1]
     assert "-- python3 train.py " not in commands[-1]
     assert "--update-weight-transport sparse_hccl" in commands[-1]
+    assert ("--sparse-hccl-packed " in commands[-1]) == packed
     assert "SPARSE_HCCL_RESULT_DIR" in commands[-1]
     assert f"--num-rollout {1 if offload_train else 2} " in commands[-1]
     assert ("--offload-train " in commands[-1]) == offload_train
